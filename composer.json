@@ -1,6 +1,10 @@
 {
     "name": "pushinbr/pam-native-webview",
     "description": "Optional hardened native WebView for PAM Native.",
+    "homepage": "https://pamphp.com/native/components/webview/",
+    "support": {
+        "docs": "https://pamphp.com/native/components/webview/"
+    },
     "type": "pam-native-plugin",
     "license": "Apache-2.0",
     "keywords": [

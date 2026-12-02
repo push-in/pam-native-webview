@@ -29,7 +29,7 @@ pam doctor --fix
 
 `pam composer` runs Composer on PAM's verified PHP runtime. Rebuild the native host after adding the package.
 
-New to PAM? Create a project with `pam init my-app --template native` (see the [PAM Native overview](https://push-in.github.io/pam-docs/native/overview/)).
+New to PAM? Create a project with `pam init my-app --template native` (see the [PAM Native overview](https://pamphp.com/native/overview/)).
 
 <a id="quick-example"></a>
 ## <picture><img src=".github/assets/icons/code.svg" width="22" height="22" alt=""></picture> Quick example
@@ -99,7 +99,7 @@ This capability moved out of the PAM Native core in 1.46. The core keeps depreca
 
 - [Changelog](CHANGELOG.md)
 - [Extraction report (Portuguese)](RELATORIO.md)
-- [PAM Native overview](https://push-in.github.io/pam-docs/native/overview/)
+- [PAM Native overview](https://pamphp.com/native/overview/)
 - [Report an issue](https://github.com/push-in/pam-native-webview/issues)
 
 <a id="pam-ecosystem"></a>
@@ -116,6 +116,6 @@ PAM runs PHP natively on servers, desktops and phones. This repository is one pi
 | --- | --- | --- | --- |
 | the runtime and CLI | native desktop apps in PHP | native Android and iOS apps in PHP | every official package and plugin |
 
-<sub>Docs: [push-in.github.io/pam-docs](https://push-in.github.io/pam-docs/introduction/) · [Issues](https://github.com/push-in/pam-native-webview/issues)</sub>
+<sub>Docs: [pamphp.com](https://pamphp.com/introduction/) · [Issues](https://github.com/push-in/pam-native-webview/issues)</sub>
 
 <p align="center"><sub><a href="LICENSE">Apache License 2.0</a> · Made in Brazil by Pushin</sub></p>

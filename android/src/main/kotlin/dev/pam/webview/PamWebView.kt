@@ -92,6 +92,24 @@ internal object PamWebBridge {
         return host.lowercase() in allowedHosts
     }
 
+    /**
+     * Whether a page may show and get `injectedJavaScript`: every page with
+     * no `allowedHosts`, otherwise a listed host, or inline content
+     * (`about:`, `data:`) that the app loaded.
+     */
+    fun allowsPage(scheme: String?, host: String?, allowedHosts: Set<String>): Boolean {
+        if (allowedHosts.isEmpty() || scheme == "about" || scheme == "data") return true
+        return host?.lowercase() in allowedHosts
+    }
+
+    /**
+     * Whether the main frame may navigate there. A page never navigates to a
+     * data: URL with allowedHosts set: its origin is the opaque one that
+     * inline HTML posts with.
+     */
+    fun allowsNavigation(scheme: String?, host: String?, allowedHosts: Set<String>): Boolean =
+        !(allowedHosts.isNotEmpty() && scheme == "data") && allowsPage(scheme, host, allowedHosts)
+
     /** A changed, non-empty script runs at once on a page that already finished loading. */
     fun runsOnChange(previous: String, next: String, pageLoaded: Boolean): Boolean =
         pageLoaded && next.isNotEmpty() && next != previous
@@ -178,7 +196,7 @@ internal class PamWebView(context: Context) : WebView(context), NativePropertyVi
      * `window.ReactNativeWebView` comes from a web message listener, which
      * tells the main frame from the others and reports the real origin.
      * WebViews without it get no script channel (never the frame-blind
-     * `addJavascriptInterface`); `pam://message` navigations still post.
+     * `addJavascriptInterface`).
      */
     private val scriptChannel: Boolean
     private var reportedNoScriptChannel = false
@@ -235,11 +253,12 @@ internal class PamWebView(context: Context) : WebView(context), NativePropertyVi
         }
         webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                // No frame ever loads pam://message; only the main frame posts with it.
-                if (isPamMessage(request.url)) {
-                    if (request.isForMainFrame) postPamMessage(request.url)
-                    return true
-                }
+                // Up to 0.2.0, a pam://message?data= navigation posted for the
+                // main frame. isForMainFrame names the frame that navigates,
+                // not the one that asked: an iframe allowed to navigate the
+                // top (an ad after one tap) posted with the main frame's
+                // origin. No frame loads it, and nothing posts with it.
+                if (isPamMessage(request.url)) return true
                 return request.isForMainFrame && !allowsNavigation(request.url)
             }
 
@@ -440,22 +459,11 @@ internal class PamWebView(context: Context) : WebView(context), NativePropertyVi
 
     private fun isPamMessage(uri: Uri): Boolean = uri.scheme == "pam" && uri.host == "message"
 
-    /** A pam://message?data= navigation of the main frame: the current page posts it. */
-    private fun postPamMessage(uri: Uri) {
-        val origin = PamWebBridge.originOf(url)
-        if (!PamWebBridge.allowsOrigin(origin, allowedHosts)) return
-        onMessage?.invoke(uri.getQueryParameter("data").orEmpty(), origin)
-    }
-
-    private fun allows(uri: Uri): Boolean {
-        if (allowedHosts.isEmpty() || uri.scheme == "about" || uri.scheme == "data") return true
-        val host = uri.host?.lowercase() ?: return false
-        return host in allowedHosts
-    }
+    private fun allows(uri: Uri): Boolean = PamWebBridge.allowsPage(uri.scheme, uri.host, allowedHosts)
 
     /** Main-frame navigation check: a blocked one is cancelled, and fails only a load that never showed a page. */
     private fun allowsNavigation(uri: Uri): Boolean {
-        if (allows(uri)) return true
+        if (PamWebBridge.allowsNavigation(uri.scheme, uri.host, allowedHosts)) return true
         if (PamWebBridge.blockedNavigationFails(pageLoaded)) {
             cancelLoadTimeout()
             onError?.invoke("WebView blocked navigation to ${uri.host.orEmpty()}", PamWebBridge.ERROR_BLOCKED)

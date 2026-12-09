@@ -68,6 +68,24 @@ class PamWebBridgeTest {
     }
 
     @Test
+    fun allowedHostsLimitPagesAndNavigationButNeverInlineContent() {
+        val hosts = setOf("trusted.example")
+        assertTrue(PamWebBridge.allowsPage("https", "Trusted.Example", hosts))
+        assertFalse(PamWebBridge.allowsPage("https", "evil.example", hosts))
+        assertFalse(PamWebBridge.allowsPage("pam", "message", hosts))
+        assertFalse(PamWebBridge.allowsPage("file", null, hosts))
+        assertTrue(PamWebBridge.allowsPage("about", null, hosts))
+        assertTrue(PamWebBridge.allowsPage("data", null, hosts))
+        assertTrue(PamWebBridge.allowsPage("https", "evil.example", emptySet()))
+
+        assertTrue(PamWebBridge.allowsNavigation("https", "trusted.example", hosts))
+        assertTrue(PamWebBridge.allowsNavigation("about", null, hosts))
+        assertFalse(PamWebBridge.allowsNavigation("data", null, hosts))
+        assertFalse(PamWebBridge.allowsNavigation("https", "evil.example", hosts))
+        assertTrue(PamWebBridge.allowsNavigation("data", null, emptySet()))
+    }
+
+    @Test
     fun runsAChangedScriptOnlyOnALoadedPage() {
         assertTrue(PamWebBridge.runsOnChange("a", "b", pageLoaded = true))
         assertFalse(PamWebBridge.runsOnChange("a", "a", pageLoaded = true))

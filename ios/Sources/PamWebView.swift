@@ -9,10 +9,16 @@ import PamNative
 /// for react-native-webview, `window.ReactNativeWebView.postMessage(text)`;
 /// both exist from document start. The host answers by changing
 /// `injectedJavaScript`: a loaded page runs each new script once. Only the
-/// main frame may post, and each message carries the page URL.
+/// main frame of an allowed host may post, and each message carries the
+/// origin of the page that posted it.
 enum PamWebBridge {
     static let handlerName = "pam"
-    static let maxMessageCharacters = 1_048_576
+
+    /// One wire payload (keys and lengths included): what the core carries per event.
+    static let maxPayloadBytes = WireMap.maxBytes
+
+    /// The origin of a page without an http(s) one (inline HTML, file:, data:), as Android reports it.
+    static let opaqueOrigin = "null"
     static let documentStartScript = """
     window.PamNative = window.PamNative || {};
     window.PamNative.postMessage = function(value) {
@@ -23,8 +29,29 @@ enum PamWebBridge {
     };
     """
 
-    static func accepts(_ message: String, isMainFrame: Bool) -> Bool {
-        isMainFrame && message.count <= maxMessageCharacters
+    /// The WEB_VIEW_MESSAGE payload PHP receives, or nil when the message and
+    /// its origin are more than one wire payload (reported through onError).
+    static func messagePayload(_ message: String, origin: String) -> Data? {
+        guard message.utf8.count <= maxPayloadBytes else { return nil }
+        return try? WireMap.encode(["message": .text(message), "url": .text(origin)])
+    }
+
+    /// `https://host`, `http://host:8000` (the port only when it is not the
+    /// default one), or `opaqueOrigin` for every other page.
+    static func origin(scheme: String, host: String, port: Int) -> String {
+        let scheme = scheme.lowercased()
+        let host = host.lowercased()
+        guard scheme == "http" || scheme == "https", !host.isEmpty else { return opaqueOrigin }
+        let defaultPort = scheme == "https" ? 443 : 80
+        return port == 0 || port == defaultPort ? "\(scheme)://\(host)" : "\(scheme)://\(host):\(port)"
+    }
+
+    /// Every origin with no `allowedHosts`, otherwise a listed host on any
+    /// port (as navigation). Inline HTML has no origin and stays allowed.
+    static func allowsOrigin(_ origin: String, allowedHosts: Set<String>) -> Bool {
+        if allowedHosts.isEmpty || origin == opaqueOrigin { return true }
+        guard let host = URLComponents(string: origin)?.host?.lowercased() else { return false }
+        return allowedHosts.contains(host)
     }
 
     static func runsOnChange(previous: String, next: String, pageLoaded: Bool) -> Bool {
@@ -36,6 +63,7 @@ enum PamWebBridge {
     static let errorTimeout = "timeout"
     static let errorBlocked = "blocked"
     static let errorProcessGone = "process-gone"
+    static let errorMessageDropped = "message-dropped"
 
     /// A main-frame navigation outside `allowedHosts` is only cancelled once a
     /// page is shown (a link, `target=_blank`, a script redirect). Before the
@@ -85,7 +113,7 @@ final class PamWebView: WKWebView, WKNavigationDelegate, WKScriptMessageHandler,
     }
     var onLoad: (() -> Void)?
     var onError: ((String, String) -> Void)?
-    /// Message text and the URL of the page that posted it.
+    /// Message text and the origin of the main-frame page that posted it.
     var onMessage: ((String, String) -> Void)?
     private var source = ""
     private var injectedJavaScript = ""
@@ -114,7 +142,16 @@ final class PamWebView: WKWebView, WKNavigationDelegate, WKScriptMessageHandler,
                 (try? WireMap.encode(["message": .text(message), "code": .text(code)])) ?? Data()
             )
         }
-        onMessage = { [weak self] message, url in self?.onProtocolEvent?(WebViewWire.webViewMessage, (try? WireMap.encode(["message": .text(message), "url": .text(url)])) ?? Data()) }
+        onMessage = { [weak self] message, origin in
+            guard let payload = PamWebBridge.messagePayload(message, origin: origin) else {
+                self?.onError?(
+                    "WebView dropped a page message larger than the bridge carries (1 MiB with its origin)",
+                    PamWebBridge.errorMessageDropped
+                )
+                return
+            }
+            self?.onProtocolEvent?(WebViewWire.webViewMessage, payload)
+        }
         navigationDelegate = self
         // No link previews (long press) and no back/forward swipes inside the page.
         allowsLinkPreview = false
@@ -153,8 +190,10 @@ final class PamWebView: WKWebView, WKNavigationDelegate, WKScriptMessageHandler,
     func setUserAgent(_ value: String) { customUserAgent = value.isEmpty ? nil : value }
 
     func setInjectedJavaScript(_ value: String) {
+        // The host's answers go only to a page it allows.
         let runNow = javaScriptEnabled
             && PamWebBridge.runsOnChange(previous: injectedJavaScript, next: value, pageLoaded: pageLoaded)
+            && url.map(allows) == true
         injectedJavaScript = value
         if runNow { evaluateJavaScript(value) }
     }
@@ -243,7 +282,7 @@ final class PamWebView: WKWebView, WKNavigationDelegate, WKScriptMessageHandler,
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         cancelLoadTimeout()
         pageLoaded = true
-        if javaScriptEnabled && !injectedJavaScript.isEmpty {
+        if javaScriptEnabled && !injectedJavaScript.isEmpty && url.map(allows) == true {
             evaluateJavaScript(injectedJavaScript)
         }
         onLoad?()
@@ -262,9 +301,11 @@ final class PamWebView: WKWebView, WKNavigationDelegate, WKScriptMessageHandler,
         _ userContentController: WKUserContentController,
         didReceive message: WKScriptMessage
     ) {
-        let text = String(describing: message.body)
-        guard PamWebBridge.accepts(text, isMainFrame: message.frameInfo.isMainFrame) else { return }
-        onMessage?(text, url?.absoluteString ?? "")
+        guard message.frameInfo.isMainFrame else { return }
+        let source = message.frameInfo.securityOrigin
+        let origin = PamWebBridge.origin(scheme: source.`protocol`, host: source.host, port: source.port)
+        guard PamWebBridge.allowsOrigin(origin, allowedHosts: allowedHosts) else { return }
+        onMessage?(String(describing: message.body), origin)
     }
 }
 

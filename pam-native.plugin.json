@@ -13,7 +13,9 @@
         "namespace": "dev.pam.webview",
         "minSdk": 24,
         "permissions": [],
-        "dependencies": [],
+        "dependencies": [
+            "androidx.webkit:webkit:1.18.0"
+        ],
         "sourceDirs": [
             "android/src/main/kotlin"
         ]

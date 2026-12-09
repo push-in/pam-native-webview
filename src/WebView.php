@@ -121,8 +121,17 @@ final class WebView extends Element
      * Messages the page posts with `window.PamNative.postMessage(text)` or,
      * for pages written for react-native-webview,
      * `window.ReactNativeWebView.postMessage(text)` (present from document
-     * start). The second argument is the URL of the page that posted it (the
-     * main frame): check it before trusting the message.
+     * start).
+     *
+     * Only the main frame posts, and only from a host of `allowedHosts()`
+     * when the list is set: iframes (embeds, ads, widgets) never reach this
+     * handler. The second argument is the origin of the page that posted
+     * it: `https://example.com`, with the port when it is not the default
+     * one (`http://10.0.2.2:8000`), or `null` for inline HTML. Compare it
+     * with the origin you expect before acting on the message.
+     *
+     * A message larger than 1 MiB of UTF-8 (with its origin) is dropped
+     * and reported to `onError()` as `WebViewErrorCode::MessageDropped`.
      *
      * The host answers by changing `injectedJavaScript`: a page that already
      * loaded runs each new script once (and every load runs the current one).

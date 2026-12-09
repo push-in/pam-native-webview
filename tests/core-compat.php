@@ -65,7 +65,7 @@ $messageWebView = WebView::make('https://example.com/app')->onMessage(
 );
 $messageWebView->events()[EventKind::WebViewMessage->value](Wire::map([
     'message' => '{"type":1}',
-    'url' => 'https://example.com/app',
+    'url' => 'https://example.com',
 ]));
 $messageWebView->events()[EventKind::WebViewMessage->value](Wire::map(['message' => 'legacy']));
 $legacyMessages = [];
@@ -73,11 +73,11 @@ WebView::make('https://example.com/app')->onMessage(
     static function (string $message) use (&$legacyMessages): void {
         $legacyMessages[] = $message;
     },
-)->events()[EventKind::WebViewMessage->value](Wire::map(['message' => 'one', 'url' => 'https://example.com/']));
+)->events()[EventKind::WebViewMessage->value](Wire::map(['message' => 'one', 'url' => 'https://example.com']));
 $assert(
-    $webMessages === [['{"type":1}', 'https://example.com/app'], ['legacy', '']]
+    $webMessages === [['{"type":1}', 'https://example.com'], ['legacy', '']]
         && $legacyMessages === ['one'],
-    'WebView messages must carry the posting page URL and keep one-argument handlers working.',
+    'WebView messages must carry the posting page origin and keep one-argument handlers working.',
 );
 
 
@@ -93,6 +93,10 @@ $errorWebView->events()[EventKind::WebViewError->value](Wire::map([
     'message' => 'WebView renderer crashed',
     'code' => 'process-gone',
 ]));
+$errorWebView->events()[EventKind::WebViewError->value](Wire::map([
+    'message' => 'WebView dropped a page message larger than the bridge carries (1 MiB with its origin)',
+    'code' => 'message-dropped',
+]));
 $errorWebView->events()[EventKind::WebViewError->value](Wire::map(['message' => 'offline']));
 $errorWebView->events()[EventKind::WebViewError->value](Wire::map(['message' => 'x', 'code' => 'future-code']));
 $legacyErrors = [];
@@ -104,6 +108,10 @@ WebView::make('https://example.com/app')->onError(
 $assert(
     $webErrors === [
         ['WebView renderer crashed', \Pam\Native\WebView\WebViewErrorCode::ProcessGone],
+        [
+            'WebView dropped a page message larger than the bridge carries (1 MiB with its origin)',
+            \Pam\Native\WebView\WebViewErrorCode::MessageDropped,
+        ],
         ['offline', \Pam\Native\WebView\WebViewErrorCode::Load],
         ['x', \Pam\Native\WebView\WebViewErrorCode::Load],
     ] && $legacyErrors === ['timed out'],
@@ -111,6 +119,6 @@ $assert(
 );
 $assert(
     array_map(static fn ($case) => $case->value, \Pam\Native\WebView\WebViewErrorCode::cases())
-        === ['load', 'timeout', 'blocked', 'process-gone'],
+        === ['load', 'timeout', 'blocked', 'process-gone', 'message-dropped'],
     'WebViewErrorCode values must match the native error codes.',
 );

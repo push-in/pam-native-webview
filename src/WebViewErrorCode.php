@@ -28,6 +28,14 @@ enum WebViewErrorCode: string
      */
     case ProcessGone = 'process-gone';
 
+    /**
+     * A page message never reached `onMessage`: it was larger than the
+     * bridge carries (1 MiB of UTF-8 with the page origin), or the Android
+     * System WebView is too old to deliver page messages (said once, on the
+     * first page that runs JavaScript). The page stays and keeps working.
+     */
+    case MessageDropped = 'message-dropped';
+
     /** Older native sides send no code: a load failure. */
     public static function fromWire(mixed $value): self
     {

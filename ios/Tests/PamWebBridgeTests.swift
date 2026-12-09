@@ -1,3 +1,4 @@
+import PamNative
 import XCTest
 @testable import PamNativeWebView
 
@@ -8,15 +9,44 @@ final class PamWebBridgeTests: XCTestCase {
         XCTAssertTrue(PamWebBridge.documentStartScript.contains("messageHandlers.pam"))
     }
 
-    func testOnlyMainFrameMessagesWithinTheLimitPass() {
-        XCTAssertTrue(PamWebBridge.accepts("{}", isMainFrame: true))
-        XCTAssertFalse(PamWebBridge.accepts("{}", isMainFrame: false))
-        XCTAssertFalse(
-            PamWebBridge.accepts(
-                String(repeating: "x", count: PamWebBridge.maxMessageCharacters + 1),
-                isMainFrame: true
-            )
+    func testAMessageIsOneWirePayloadWithItsOrigin() throws {
+        let payload = try XCTUnwrap(PamWebBridge.messagePayload("{}", origin: "https://trusted.example"))
+        XCTAssertEqual(
+            try WireMap.decode(payload),
+            ["message": .text("{}"), "url": .text("https://trusted.example")]
         )
+    }
+
+    /// The limit counts UTF-8 bytes of the whole payload, as the core's WireMap does.
+    func testAMessageLargerThanOnePayloadIsDropped() {
+        let origin = "https://trusted.example"
+        // Map count (2), then per key: key length (2), key, type (1), value length (4).
+        let overhead = 2 + (2 + 7 + 1 + 4) + (2 + 3 + 1 + 4)
+        let room = PamWebBridge.maxPayloadBytes - overhead - origin.utf8.count
+        XCTAssertEqual(
+            PamWebBridge.messagePayload(String(repeating: "a", count: room), origin: origin)?.count,
+            PamWebBridge.maxPayloadBytes
+        )
+        XCTAssertNil(PamWebBridge.messagePayload(String(repeating: "a", count: room + 1), origin: origin))
+        XCTAssertNil(PamWebBridge.messagePayload(String(repeating: "é", count: room / 2 + 1), origin: origin))
+        XCTAssertNil(PamWebBridge.messagePayload(String(repeating: "A", count: 1_048_576), origin: origin))
+    }
+
+    func testThePageOriginKeepsOnlySchemeHostAndAPortThatIsNotTheDefault() {
+        XCTAssertEqual(PamWebBridge.origin(scheme: "https", host: "Trusted.Example", port: 0), "https://trusted.example")
+        XCTAssertEqual(PamWebBridge.origin(scheme: "https", host: "trusted.example", port: 443), "https://trusted.example")
+        XCTAssertEqual(PamWebBridge.origin(scheme: "http", host: "10.0.2.2", port: 8000), "http://10.0.2.2:8000")
+        XCTAssertEqual(PamWebBridge.origin(scheme: "about", host: "", port: 0), PamWebBridge.opaqueOrigin)
+        XCTAssertEqual(PamWebBridge.origin(scheme: "file", host: "", port: 0), PamWebBridge.opaqueOrigin)
+    }
+
+    func testOnlyAllowedHostsPostOnAnyPortAndInlinePagesStayAllowed() {
+        let hosts: Set<String> = ["trusted.example"]
+        XCTAssertTrue(PamWebBridge.allowsOrigin("https://trusted.example", allowedHosts: hosts))
+        XCTAssertTrue(PamWebBridge.allowsOrigin("http://trusted.example:8000", allowedHosts: hosts))
+        XCTAssertFalse(PamWebBridge.allowsOrigin("https://evil.example", allowedHosts: hosts))
+        XCTAssertTrue(PamWebBridge.allowsOrigin(PamWebBridge.opaqueOrigin, allowedHosts: hosts))
+        XCTAssertTrue(PamWebBridge.allowsOrigin("https://evil.example", allowedHosts: []))
     }
 
     func testChangedScriptRunsOnlyOnLoadedPage() {

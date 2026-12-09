@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 - 2026-12-09
 
 - Security: on Android, a frame other than the main one (an iframe of another site, an ad, an embed) could post page messages, which reached `onMessage` with the main frame's URL. Only the main frame posts now, through `androidx.webkit`'s web message listener; iOS already kept the main frame only.
 - Security: a page message larger than one bridge payload no longer crashes the Android app; it is dropped and reported to `onError` (`WebViewErrorCode::MessageDropped`), on both platforms.

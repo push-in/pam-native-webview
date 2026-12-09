@@ -110,17 +110,33 @@ class PamWebViewMessageInstrumentedTest {
         assertEquals(emptyList<Pair<String, String>>(), settledMessages())
     }
 
-    /** The pam://message shortcut also works without a script (a plain link). */
+    /**
+     * The pam://message?data= navigation of 0.2.0 posts nothing: Android does
+     * not say which frame asked for it. The navigation is cancelled, and the
+     * page stays.
+     */
     @Test
-    fun aMainFramePamMessageUrlStillPosts() {
+    fun aPamMessageUrlNoLongerPosts() {
         // The Android 7 WebView never consults shouldOverrideUrlLoading for a script navigation.
         assumeTrue(Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
         load(
-            "<script>document.addEventListener('DOMContentLoaded',function(){" +
-                "setTimeout(function(){location.href='pam://message?data=from-main';},300);});</script>",
+            "<script>window.stayed='yes';document.addEventListener('DOMContentLoaded',function(){" +
+                "setTimeout(function(){location.href='pam://message?data=from-link';},100);});</script>" +
+                MAIN_FRAME_POSTS,
         )
-        awaitMessage("from-main")
-        assertEquals(listOf("from-main" to TRUSTED_ORIGIN), settledMessages())
+        assertOnlyTheMainFramePosted()
+        assertEquals("\"yes\"", evaluate("String(window.stayed)"))
+    }
+
+    /** An embed allowed to navigate the top (an ad after one tap) cannot post as the main frame through pam://message. */
+    @Test
+    fun aFrameNavigatingTheTopCannotPostThroughAPamMessageUrl() {
+        assumeTrue(Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+        load(
+            """<iframe sandbox="allow-scripts allow-top-navigation" srcdoc="<script>setTimeout(function(){top.location.href='pam://message?data=from-iframe';},100)</script>"></iframe>""" +
+                MAIN_FRAME_POSTS,
+        )
+        assertOnlyTheMainFramePosted()
     }
 
     /** Same origin, but not the main frame: as on iOS, only the main frame posts. */

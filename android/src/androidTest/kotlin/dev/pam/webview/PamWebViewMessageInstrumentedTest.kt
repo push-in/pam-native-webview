@@ -1,7 +1,15 @@
 package dev.pam.webview
 
+import android.graphics.Bitmap
 import android.os.Build
 import android.os.SystemClock
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import java.io.ByteArrayInputStream
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.pam.nativeapp.protocol.WireMap
@@ -51,6 +59,30 @@ class PamWebViewMessageInstrumentedTest {
             """<iframe sandbox="allow-scripts" srcdoc="<script>window.ReactNativeWebView.postMessage('from-iframe')</script>"></iframe>""" +
                 MAIN_FRAME_POSTS,
         )
+        assertOnlyTheMainFramePosted()
+    }
+
+    /**
+     * An iframe served from another host (an ad or an embed of another
+     * site): it reaches the object and posts, and nothing gets to PHP.
+     * The frame also tells the page it posted, so the test cannot pass
+     * because the call never ran.
+     */
+    @Test
+    fun aFrameOfAnotherHostCannotPost() {
+        // WebView.getWebViewClient() (to keep the plugin's own client in front) is API 26+.
+        assumeTrue(Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+        load(
+            "<script>window.addEventListener('message',function(e){" +
+                "if(e.data==='frame-posted'&&e.origin==='https://other-host.example')window.framePosted=true;});</script>" +
+                """<iframe src="${OTHER_PAGE}frame"></iframe>""" + MAIN_FRAME_POSTS,
+            served = mapOf(
+                "${OTHER_PAGE}frame" to "<!doctype html><script>" +
+                    "window.ReactNativeWebView.postMessage('from-other-host');" +
+                    "window.parent.postMessage('frame-posted','*');</script>",
+            ),
+        )
+        awaitTrue("the other host's frame to post") { evaluate("String(window.framePosted)") == "\"true\"" }
         assertOnlyTheMainFramePosted()
     }
 
@@ -158,7 +190,12 @@ class PamWebViewMessageInstrumentedTest {
         assertEquals(listOf(MESSAGE_DROPPED), errors.map { it.second })
     }
 
-    private fun load(body: String, inline: Boolean = false, page: String = TRUSTED_PAGE) {
+    private fun load(
+        body: String,
+        inline: Boolean = false,
+        page: String = TRUSTED_PAGE,
+        served: Map<String, String> = emptyMap(),
+    ) {
         instrumentation.runOnMainSync {
             val created = PamWebView(instrumentation.targetContext)
             created.onProtocolEvent = { kind, payload ->
@@ -174,6 +211,9 @@ class PamWebViewMessageInstrumentedTest {
             }
             created.setJavaScriptEnabled(true)
             created.setAllowedHosts(TRUSTED_HOST)
+            if (served.isNotEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                created.webViewClient = Serving(created.webViewClient, served)
+            }
             val html = "<!doctype html><html><body>$body</body></html>"
             if (inline) {
                 created.setSource(html)
@@ -224,6 +264,34 @@ class PamWebViewMessageInstrumentedTest {
     private fun assertOnlyTheMainFramePosted() {
         awaitMessage("from-main")
         assertEquals(listOf("from-main" to TRUSTED_ORIGIN), settledMessages())
+    }
+
+    /**
+     * The plugin's own client in front, plus pages served without the network
+     * (`served`: URL to HTML), as another host would serve them.
+     */
+    private class Serving(private val plugin: WebViewClient, private val served: Map<String, String>) : WebViewClient() {
+        override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? =
+            served[request.url.toString()]?.let {
+                WebResourceResponse("text/html", "UTF-8", ByteArrayInputStream(it.toByteArray()))
+            } ?: plugin.shouldInterceptRequest(view, request)
+
+        override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) =
+            plugin.shouldOverrideUrlLoading(view, request)
+
+        @Deprecated("Deprecated in Java")
+        @Suppress("DEPRECATION")
+        override fun shouldOverrideUrlLoading(view: WebView, url: String) = plugin.shouldOverrideUrlLoading(view, url)
+
+        override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) = plugin.onPageStarted(view, url, favicon)
+
+        override fun onPageFinished(view: WebView, url: String) = plugin.onPageFinished(view, url)
+
+        override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) =
+            plugin.onReceivedError(view, request, error)
+
+        override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail) =
+            plugin.onRenderProcessGone(view, detail)
     }
 
     private companion object {

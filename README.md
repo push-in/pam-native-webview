@@ -40,16 +40,18 @@ use Pam\Native\WebView\WebViewErrorCode;
 
 $view = WebView::make('https://example.com/app')
     ->allowedHosts(['example.com', 'cdn.example.com'])
-    ->onMessage(function (string $message, string $url): void {
-        // Posted by the page with window.PamNative.postMessage(text).
-        // Check $url before trusting the message.
+    ->onMessage(function (string $message, string $origin): void {
+        // Posted by the main frame with window.PamNative.postMessage(text).
+        if ($origin !== 'https://example.com') {
+            return;
+        }
     })
     ->onError(function (string $message, WebViewErrorCode $code): void {
         // ProcessGone: remount the view (new key) or show a failure.
     });
 ```
 
-`WebView::make()` accepts an `https`, `http` or `file` URL or an inline HTML string (up to 1 MiB). JavaScript, DOM storage and inline media are on by default; turn them off with `javaScriptEnabled(false)`, `domStorageEnabled(false)` and `allowsInlineMedia(false)`. Pages written for react-native-webview can keep calling `window.ReactNativeWebView.postMessage(text)`. The host answers a page by changing `injectedJavaScript()`: a page that already loaded runs each new script once.
+`WebView::make()` accepts an `https`, `http` or `file` URL or an inline HTML string (up to 1 MiB). JavaScript, DOM storage and inline media are on by default; turn them off with `javaScriptEnabled(false)`, `domStorageEnabled(false)` and `allowsInlineMedia(false)`. Pages written for react-native-webview can keep calling `window.ReactNativeWebView.postMessage(text)`. The host answers a page by changing `injectedJavaScript()`: a page that already loaded runs each new script once. See [Page messages](#page-messages) for who can post and what the second argument holds.
 
 <a id="platform-support"></a>
 ## <picture><img src=".github/assets/icons/grid.svg" width="22" height="22" alt=""></picture> Platform support
@@ -71,7 +73,17 @@ $view = WebView::make('https://example.com/app')
 | `injectedJavaScript(string)` | Script run on every load (at most 1 MiB) |
 | `allowedHosts(list<string>)` | Navigation host allowlist (see [Errors](#errors)) |
 | `scrollEnabled(bool)`, `overScrollMode(ScrollOverScrollMode)` | `scrollEnabled(false)` stops scrolling, bounce and over-scroll (full-screen pages such as games) |
-| `onLoad(Closure)`, `onError(Closure(string $message, WebViewErrorCode $code))`, `onMessage(Closure(string $message, string $url))` | Native events; one-argument `onError` handlers keep working |
+| `onLoad(Closure)`, `onError(Closure(string $message, WebViewErrorCode $code))`, `onMessage(Closure(string $message, string $origin))` | Native events; one-argument `onError` and `onMessage` handlers keep working |
+
+<a id="page-messages"></a>
+### Page messages
+
+- **Only the main frame posts.** Iframes (embeds, ads, widgets, of any origin) never reach `onMessage`.
+- **The second argument is the origin of the page that posted the message:** `https://example.com`, with the port when it is not the default one (`http://10.0.2.2:8000`), or `null` for inline HTML. Compare it with the origin you expect before acting on the message, and treat the text as untrusted input.
+- **With `allowedHosts()` set, only pages of those hosts post** (any port, as for navigation). Inline HTML keeps posting.
+- **`injectedJavaScript()` runs only on a page that `allowedHosts()` covers.** That script is how the host answers.
+- **A message larger than 1 MiB of UTF-8 (with its origin) is dropped.** The page keeps working, and `onError` receives `MessageDropped`.
+- **Android:** the channel uses the WebView's web message listener (`androidx.webkit`), which tells the main frame apart and reports the real origin. An Android System WebView too old for it has no `window.ReactNativeWebView`, and the plugin says so once through `onError` (`MessageDropped`). Up to 0.2.0, any frame could post on Android, and the second argument was the URL of the main frame, whichever frame posted.
 
 <a id="errors"></a>
 ### Errors
@@ -84,10 +96,20 @@ $view = WebView::make('https://example.com/app')
 | `Timeout` | The first page did not finish within 30 seconds | Both |
 | `Blocked` | The page being loaded, or a redirect while it loads, is outside `allowedHosts`, or `allowedHosts` changed to exclude the current page | Both |
 | `ProcessGone` | The web content process died | Android `onRenderProcessGone` (8.0+), iOS `webViewWebContentProcessDidTerminate` |
+| `MessageDropped` | A page message larger than 1 MiB of UTF-8 (with its origin) was dropped; or, once per view, this Android System WebView cannot deliver page messages | Both; the old WebView case is Android only |
 
 A link, `target=_blank` or script redirect outside `allowedHosts` on a page that already finished loading is only cancelled: the page stays and `onError` is not called (react-native-webview `onShouldStartLoadWithRequest` returning `false`). Open such links yourself if needed.
 
 `ProcessGone`: on Android the renderer crashed or the system killed it (memory pressure while the page is open or in the background). Android would otherwise kill the whole app; the plugin keeps the app running, hides that WebView and destroys it once it leaves the screen, since a WebView whose renderer died can never be used again. On iOS the WebContent process was terminated and the page is blank. On both, remount the web view with a new key to load again, or show a failure. Native sides older than 0.2.0 send no code, which reads as `Load`.
+
+<a id="evaluated-packages"></a>
+## Evaluated packages
+
+Checked on Google's Maven repository and OSV on 2026-12-09.
+
+| Package | License | Latest | Decision |
+| --- | --- | --- | --- |
+| [`androidx.webkit:webkit`](https://developer.android.com/jetpack/androidx/releases/webkit) | Apache-2.0 | 1.18.0 (2026-10-21); 1.19.0-alpha03 (2026-12-02) | Used on Android for the page channel. `WebViewCompat.addWebMessageListener` reports the main frame and the real origin of each message, which `addJavascriptInterface` cannot. It is Google's AndroidX library and the official API for this. minSdk 24, as this plugin; it depends only on AndroidX `core` 1.1.0, `annotation` 1.8.1, `annotation-experimental` 1.3.0 and `jspecify` 1.0.0. No advisories in OSV. |
 
 <a id="core-extraction"></a>
 ## <picture><img src=".github/assets/icons/layers.svg" width="22" height="22" alt=""></picture> Core extraction (1.46)

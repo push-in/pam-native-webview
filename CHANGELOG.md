@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Security: on Android, a frame other than the main one (an iframe of another site, an ad, an embed) could post page messages, which reached `onMessage` with the main frame's URL. Only the main frame posts now, through `androidx.webkit`'s web message listener; iOS already kept the main frame only.
+- Security: a page message larger than one bridge payload no longer crashes the Android app; it is dropped and reported to `onError` (`WebViewErrorCode::MessageDropped`), on both platforms.
+- Security: with `allowedHosts()`, only pages of those hosts post, and `injectedJavaScript()` runs only on a page the list covers.
+- Changed: the second argument of `onMessage` is the origin of the page that posted the message (`https://example.com`, `http://10.0.2.2:8000`, or `null` for inline HTML), on Android and iOS, instead of a page URL. Migration: compare it with the origin you expect (`$origin === 'https://example.com'`); a check on a URL prefix such as `str_starts_with($url, 'https://example.com/')` no longer matches and drops every message.
+- Added: `WebViewErrorCode::MessageDropped`.
+- Android: depends on `androidx.webkit:webkit` 1.18.0. A WebView without the web message listener has no script channel and says so once through `onError`.
+
 ## 0.2.0 - 2026-11-18
 
 - Fixed: Android keeps the app alive when the WebView renderer dies (onRenderProcessGone); iOS reports WebContent termination; both send onError with WebViewErrorCode::ProcessGone.

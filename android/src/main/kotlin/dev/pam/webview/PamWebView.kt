@@ -12,13 +12,16 @@ import android.os.Handler
 import android.os.Looper
 import android.view.View
 import android.webkit.CookieManager
-import android.webkit.JavascriptInterface
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.webkit.WebMessageCompat
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import java.net.URI
 
 /**
  * Page ↔ host channel rules shared by the Android and iOS web views, kept
@@ -27,21 +30,67 @@ import android.webkit.WebViewClient
  * Pages post with `window.PamNative.postMessage(text)` or, for pages written
  * for react-native-webview, `window.ReactNativeWebView.postMessage(text)`;
  * the second exists from document start. The host answers by changing
- * `injectedJavaScript`: a loaded page runs each new script once. Messages
- * carry the main-frame URL; the host still checks its own protocol (nonce),
- * since any frame of the page can reach the interface.
+ * `injectedJavaScript`: a loaded page runs each new script once.
+ *
+ * Only the main frame posts, and only from a host of `allowedHosts`. Each
+ * message carries the origin of the page that posted it (`scheme://host`,
+ * plus the port when it is not the default one), never a URL a frame could
+ * borrow.
  */
 internal object PamWebBridge {
     const val INTERFACE_NAME = "ReactNativeWebView"
-    const val MAX_MESSAGE_CHARS = 1_048_576
+
+    /** One wire payload (`WireMap`, keys and lengths included): what the core carries per event. */
+    const val MAX_PAYLOAD_BYTES = 1_048_576
+
+    /** How the web message listener reports a page without an http(s) origin (inline HTML, file:, content:, data:). */
+    const val OPAQUE_ORIGIN = "null"
 
     /** `PamNative.postMessage` as an alias of the document-start interface. */
     const val ALIAS_SCRIPT =
         "window.PamNative=window.PamNative||{};" +
             "window.PamNative.postMessage=function(v){window.ReactNativeWebView.postMessage(String(v));};true;"
 
-    fun accepts(message: String?): Boolean =
-        message != null && message.length <= MAX_MESSAGE_CHARS
+    /**
+     * The WEB_VIEW_MESSAGE payload PHP receives, or null when the message and
+     * its origin are more than one wire payload: the page reports it through
+     * onError instead of taking the app down.
+     */
+    fun messagePayload(message: String, origin: String): ByteArray? {
+        // UTF-8 never takes fewer bytes than UTF-16 units: no copy of a message that cannot fit.
+        if (message.length > MAX_PAYLOAD_BYTES) return null
+        return try {
+            WireMap.encode(mapOf("message" to WireValue.Text(message), "url" to WireValue.Text(origin)))
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+    }
+
+    /**
+     * The origin of a page URL, serialized as the web message listener
+     * reports one: `https://host`, `http://host:8000`, and [OPAQUE_ORIGIN]
+     * for every other page (file: and content: included).
+     */
+    fun originOf(url: String?): String {
+        val uri = url?.let { runCatching { URI(it) }.getOrNull() } ?: return OPAQUE_ORIGIN
+        val scheme = uri.scheme?.lowercase()
+        val host = uri.host?.lowercase()
+        if (host == null || (scheme != "http" && scheme != "https")) return OPAQUE_ORIGIN
+        val defaultPort = if (scheme == "https") 443 else 80
+        return if (uri.port == -1 || uri.port == defaultPort) "$scheme://$host" else "$scheme://$host:${uri.port}"
+    }
+
+    /**
+     * Whether a message from this origin reaches PHP: every origin with no
+     * `allowedHosts`, otherwise a listed host on any port (as navigation).
+     * A page without an origin (inline HTML, or a data: page an allowed one
+     * opened) is the app's own content.
+     */
+    fun allowsOrigin(origin: String, allowedHosts: Set<String>): Boolean {
+        if (allowedHosts.isEmpty() || origin == OPAQUE_ORIGIN) return true
+        val host = runCatching { URI(origin).host }.getOrNull() ?: return false
+        return host.lowercase() in allowedHosts
+    }
 
     /** A changed, non-empty script runs at once on a page that already finished loading. */
     fun runsOnChange(previous: String, next: String, pageLoaded: Boolean): Boolean =
@@ -62,6 +111,7 @@ internal object PamWebBridge {
     const val ERROR_TIMEOUT = "timeout"
     const val ERROR_BLOCKED = "blocked"
     const val ERROR_PROCESS_GONE = "process-gone"
+    const val ERROR_MESSAGE_DROPPED = "message-dropped"
 
     /**
      * A main-frame navigation outside `allowedHosts` is only cancelled once a
@@ -88,7 +138,7 @@ private object WebViewWire {
     const val WEB_VIEW_MESSAGE = 50
 }
 
-@SuppressLint("SetJavaScriptEnabled", "JavascriptInterface")
+@SuppressLint("SetJavaScriptEnabled")
 internal class PamWebView(context: Context) : WebView(context), NativePropertyView {
     override var onProtocolEvent: ((Int, ByteArray) -> Unit)? = null
     override fun pauseHost() = onHostPause()
@@ -123,10 +173,19 @@ internal class PamWebView(context: Context) : WebView(context), NativePropertyVi
     private var running = true
     /** The renderer died: this WebView can never be used again (Android 8.0+ contract). */
     private var processGone = false
+
+    /**
+     * `window.ReactNativeWebView` comes from a web message listener, which
+     * tells the main frame from the others and reports the real origin.
+     * WebViews without it get no script channel (never the frame-blind
+     * `addJavascriptInterface`); `pam://message` navigations still post.
+     */
+    private val scriptChannel: Boolean
+    private var reportedNoScriptChannel = false
     var onLoad: (() -> Unit)? = null
     var onError: ((String, String) -> Unit)? = null
 
-    /** Message text and the URL of the page that posted it. */
+    /** Message text and the origin of the main-frame page that posted it. */
     var onMessage: ((String, String) -> Unit)? = null
 
     init {
@@ -137,7 +196,17 @@ internal class PamWebView(context: Context) : WebView(context), NativePropertyVi
                 WireMap.encode(mapOf("message" to WireValue.Text(message), "code" to WireValue.Text(code))),
             )
         }
-        onMessage = { message, url -> onProtocolEvent?.invoke(WebViewWire.WEB_VIEW_MESSAGE, WireMap.encode(mapOf("message" to WireValue.Text(message), "url" to WireValue.Text(url)))) }
+        onMessage = { message, origin ->
+            val payload = PamWebBridge.messagePayload(message, origin)
+            if (payload != null) {
+                onProtocolEvent?.invoke(WebViewWire.WEB_VIEW_MESSAGE, payload)
+            } else {
+                onError?.invoke(
+                    "WebView dropped a page message larger than the bridge carries (1 MiB with its origin)",
+                    PamWebBridge.ERROR_MESSAGE_DROPPED,
+                )
+            }
+        }
 
         // Hardened defaults: no file/content access, no popups or new
         // windows, no mixed content, no geolocation, no third-party cookies
@@ -152,14 +221,32 @@ internal class PamWebView(context: Context) : WebView(context), NativePropertyVi
         settings.builtInZoomControls = false
         settings.displayZoomControls = false
         CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
-        addJavascriptInterface(MessageInterface(), PamWebBridge.INTERFACE_NAME)
+        // Every frame gets the object ("*"); the listener keeps the main frame
+        // of an allowed host. Origin rules cannot say "this host on any port",
+        // which allowedHosts means.
+        scriptChannel = if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            WebViewCompat.addWebMessageListener(this, PamWebBridge.INTERFACE_NAME, setOf("*")) { _, message, sourceOrigin, isMainFrame, _ ->
+                // Re-serialized, so PHP gets one form whatever the WebView version writes.
+                receive(message, PamWebBridge.originOf(sourceOrigin.toString()), isMainFrame)
+            }
+            true
+        } else {
+            false
+        }
         webViewClient = object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
-                handlePamMessage(request.url) || request.isForMainFrame && !allowsNavigation(request.url)
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                // No frame ever loads pam://message; only the main frame posts with it.
+                if (isPamMessage(request.url)) {
+                    if (request.isForMainFrame) postPamMessage(request.url)
+                    return true
+                }
+                return request.isForMainFrame && !allowsNavigation(request.url)
+            }
 
+            // Android 7.0+ (minSdk 24) calls the overload above. This one cannot tell frames apart, so it only blocks.
             @Deprecated("Deprecated in Java")
             override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean =
-                Uri.parse(url).let { handlePamMessage(it) || !allowsNavigation(it) }
+                Uri.parse(url).let { isPamMessage(it) || !allowsNavigation(it) }
 
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
                 pageLoaded = false
@@ -170,8 +257,10 @@ internal class PamWebView(context: Context) : WebView(context), NativePropertyVi
                 pageLoaded = true
                 if (settings.javaScriptEnabled) {
                     evaluateJavascript(PamWebBridge.ALIAS_SCRIPT, null)
+                    if (!scriptChannel) reportNoScriptChannel()
                 }
-                if (settings.javaScriptEnabled && injectedJavaScript.isNotEmpty()) {
+                // The host's answers go only to a page it allows.
+                if (settings.javaScriptEnabled && injectedJavaScript.isNotEmpty() && allows(Uri.parse(url))) {
                     evaluateJavascript(injectedJavaScript, null)
                 }
                 onLoad?.invoke()
@@ -228,14 +317,21 @@ internal class PamWebView(context: Context) : WebView(context), NativePropertyVi
         destroy()
     }
 
-    /** Called on a binder thread; delivered on the main thread with the page URL of that moment. */
-    private inner class MessageInterface {
-        @JavascriptInterface
-        fun postMessage(value: String?) {
-            if (!PamWebBridge.accepts(value)) return
-            val text = value ?: return
-            main.post { if (!processGone) onMessage?.invoke(text, url.orEmpty()) }
-        }
+    /** A web message listener call (UI thread): text from the main frame of an allowed host. */
+    private fun receive(message: WebMessageCompat, origin: String, isMainFrame: Boolean) {
+        if (processGone || !isMainFrame || message.type != WebMessageCompat.TYPE_STRING) return
+        if (!PamWebBridge.allowsOrigin(origin, allowedHosts)) return
+        onMessage?.invoke(message.data.orEmpty(), origin)
+    }
+
+    /** No script channel on this WebView: said once, on the first page that runs JavaScript. */
+    private fun reportNoScriptChannel() {
+        if (reportedNoScriptChannel) return
+        reportedNoScriptChannel = true
+        onError?.invoke(
+            "This Android System WebView cannot deliver page messages (no WEB_MESSAGE_LISTENER); update it",
+            PamWebBridge.ERROR_MESSAGE_DROPPED,
+        )
     }
 
     fun setSource(value: String) {
@@ -273,7 +369,8 @@ internal class PamWebView(context: Context) : WebView(context), NativePropertyVi
     fun setInjectedJavaScript(value: String) {
         if (processGone) return
         val runNow = settings.javaScriptEnabled &&
-            PamWebBridge.runsOnChange(injectedJavaScript, value, pageLoaded)
+            PamWebBridge.runsOnChange(injectedJavaScript, value, pageLoaded) &&
+            url?.let { allows(Uri.parse(it)) } == true
         injectedJavaScript = value
         if (runNow) evaluateJavascript(value, null)
     }
@@ -341,11 +438,13 @@ internal class PamWebView(context: Context) : WebView(context), NativePropertyVi
         if (next) onResume() else onPause()
     }
 
-    private fun handlePamMessage(uri: Uri): Boolean {
-        if (uri.scheme != "pam" || uri.host != "message") return false
-        val text = uri.getQueryParameter("data").orEmpty()
-        if (PamWebBridge.accepts(text)) onMessage?.invoke(text, url.orEmpty())
-        return true
+    private fun isPamMessage(uri: Uri): Boolean = uri.scheme == "pam" && uri.host == "message"
+
+    /** A pam://message?data= navigation of the main frame: the current page posts it. */
+    private fun postPamMessage(uri: Uri) {
+        val origin = PamWebBridge.originOf(url)
+        if (!PamWebBridge.allowsOrigin(origin, allowedHosts)) return
+        onMessage?.invoke(uri.getQueryParameter("data").orEmpty(), origin)
     }
 
     private fun allows(uri: Uri): Boolean {

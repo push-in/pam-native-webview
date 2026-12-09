@@ -7,6 +7,9 @@ import androidx.test.platform.app.InstrumentationRegistry
 import dev.pam.nativeapp.protocol.WireMap
 import dev.pam.nativeapp.protocol.WireValue
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -33,6 +36,7 @@ class PamWebViewMessageInstrumentedTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val messages = CopyOnWriteArrayList<Pair<String, String>>()
     private val errors = CopyOnWriteArrayList<Pair<String, String>>()
+    private val loaded = CountDownLatch(1)
     private var view: PamWebView? = null
 
     @After
@@ -58,6 +62,22 @@ class PamWebViewMessageInstrumentedTest {
         assertEquals(emptyList<Pair<String, String>>(), errors.toList())
     }
 
+    /**
+     * A main frame on a host outside allowedHosts cannot post. Navigation
+     * never leads there; the page is loaded straight, as a redirect the
+     * navigation check missed would leave it.
+     */
+    @Test
+    fun aMainFrameOfAnotherHostCannotPost() {
+        load(
+            "<script>document.addEventListener('DOMContentLoaded',function(){setTimeout(function(){" +
+                "window.ReactNativeWebView.postMessage('from-main');window.mainPosted=true;},500);});</script>",
+            page = OTHER_PAGE,
+        )
+        awaitTrue("the page to post") { evaluate("String(window.mainPosted)") == "\"true\"" }
+        assertEquals(emptyList<Pair<String, String>>(), settledMessages())
+    }
+
     /** The pam://message shortcut also works without a script (a plain link). */
     @Test
     fun aMainFramePamMessageUrlStillPosts() {
@@ -81,11 +101,44 @@ class PamWebViewMessageInstrumentedTest {
         assertOnlyTheMainFramePosted()
     }
 
+    /**
+     * A page that allowedHosts no longer covers stays shown after the Blocked
+     * error. It can no longer post, and it gets no further answer from the
+     * host (injectedJavaScript).
+     */
+    @Test
+    fun anExcludedPageNeitherPostsNorGetsAnswers() {
+        load(MAIN_FRAME_POSTS)
+        assertTrue("the page never finished loading", loaded.await(15, TimeUnit.SECONDS))
+        awaitMessage("from-main")
+        instrumentation.runOnMainSync { view?.setInjectedJavaScript("window.pamAnswer=1;") }
+        assertEquals("\"1\"", evaluate("String(window.pamAnswer)"))
+        instrumentation.runOnMainSync {
+            view?.setAllowedHosts("other.example")
+            view?.setInjectedJavaScript("window.pamAnswer=2;")
+        }
+        assertEquals("\"1\"", evaluate("String(window.pamAnswer)"))
+        assertEquals("\"sent\"", evaluate("window.ReactNativeWebView.postMessage('after-exclusion'),'sent'"))
+        assertEquals(listOf("from-main" to TRUSTED_ORIGIN), settledMessages())
+        assertEquals(listOf(PamWebBridge.ERROR_BLOCKED), errors.map { it.second })
+    }
+
     /** Needs no script in the iframe: its `src` alone used to post. */
     @Test
     fun anIframeCannotPostThroughAPamMessageUrl() {
         load("""<iframe src="pam://message?data=from-iframe"></iframe>""" + MAIN_FRAME_POSTS)
         assertOnlyTheMainFramePosted()
+    }
+
+    /**
+     * Inline HTML (`WebView::make('<html>…')`) has no origin of its own, and
+     * allowedHosts, which only limits where it navigates, keeps its messages.
+     */
+    @Test
+    fun anInlinePageStillPostsWithANullOrigin() {
+        load(MAIN_FRAME_POSTS, inline = true)
+        awaitMessage("from-main")
+        assertEquals(listOf("from-main" to OPAQUE_ORIGIN), settledMessages())
     }
 
     /**
@@ -105,11 +158,12 @@ class PamWebViewMessageInstrumentedTest {
         assertEquals(listOf(MESSAGE_DROPPED), errors.map { it.second })
     }
 
-    private fun load(body: String) {
+    private fun load(body: String, inline: Boolean = false, page: String = TRUSTED_PAGE) {
         instrumentation.runOnMainSync {
             val created = PamWebView(instrumentation.targetContext)
             created.onProtocolEvent = { kind, payload ->
                 when (kind) {
+                    WEB_VIEW_LOAD -> loaded.countDown()
                     WEB_VIEW_MESSAGE -> WireMap.decode(payload).let {
                         messages += text(it, "message") to text(it, "url")
                     }
@@ -120,24 +174,41 @@ class PamWebViewMessageInstrumentedTest {
             }
             created.setJavaScriptEnabled(true)
             created.setAllowedHosts(TRUSTED_HOST)
-            created.loadDataWithBaseURL(
-                TRUSTED_PAGE,
-                "<!doctype html><html><body>$body</body></html>",
-                "text/html",
-                "UTF-8",
-                TRUSTED_PAGE,
-            )
+            val html = "<!doctype html><html><body>$body</body></html>"
+            if (inline) {
+                created.setSource(html)
+            } else {
+                created.loadDataWithBaseURL(page, html, "text/html", "UTF-8", page)
+            }
             view = created
         }
+    }
+
+    /** The page's answer to a script, as JSON (evaluateJavascript). */
+    private fun evaluate(script: String): String {
+        val result = AtomicReference<String>()
+        val done = CountDownLatch(1)
+        instrumentation.runOnMainSync {
+            view?.evaluateJavascript(script) {
+                result.set(it)
+                done.countDown()
+            }
+        }
+        assertTrue("$script never answered", done.await(10, TimeUnit.SECONDS))
+        return result.get()
     }
 
     private fun text(values: Map<String, WireValue>, key: String) = (values[key] as? WireValue.Text)?.value.orEmpty()
 
     private fun awaitMessage(text: String) {
+        awaitTrue("\"$text\" to arrive") { messages.any { it.first == text } }
+    }
+
+    private fun awaitTrue(description: String, condition: () -> Boolean) {
         val deadline = SystemClock.uptimeMillis() + 15_000
-        while (messages.none { it.first == text }) {
+        while (!condition()) {
             assertTrue(
-                "\"$text\" never arrived; messages ${messages.map { it.first.take(40) to it.second }}, errors $errors",
+                "timed out waiting for $description; messages ${messages.map { it.first.take(40) to it.second }}, errors $errors",
                 SystemClock.uptimeMillis() < deadline,
             )
             Thread.sleep(50)
@@ -156,11 +227,16 @@ class PamWebViewMessageInstrumentedTest {
     }
 
     private companion object {
+        const val WEB_VIEW_LOAD = 48
         const val WEB_VIEW_ERROR = 49
         const val WEB_VIEW_MESSAGE = 50
         const val TRUSTED_HOST = "trusted.example"
         const val TRUSTED_PAGE = "https://trusted.example/"
         const val TRUSTED_ORIGIN = "https://trusted.example"
+        const val OTHER_PAGE = "https://other-host.example/"
+
+        /** What PHP reads: the origin of a page without one, and the onError code of a dropped message. */
+        const val OPAQUE_ORIGIN = "null"
         const val MESSAGE_DROPPED = "message-dropped"
 
         /** The main frame posts after the iframes had their chance. */

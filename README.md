@@ -20,7 +20,7 @@ Extracted from the PAM Native 1.46 core: WKWebView on iOS and Android WebView be
 <a id="install"></a>
 ## <picture><img src=".github/assets/icons/terminal.svg" width="22" height="22" alt=""></picture> Install
 
-Inside a PAM Native project (PAM Native 1.46 or later):
+Inside a PAM Native project (PAM Native 1.53.1 or later):
 
 ```sh
 pam composer require pushinbr/pam-native-webview

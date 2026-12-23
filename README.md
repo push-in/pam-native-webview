@@ -60,7 +60,7 @@ $view = WebView::make('https://example.com/app')
 | --- | --- | --- |
 | Android | API 24+ | Platform WebView; no permissions declared |
 | iOS | 15.0+ | WebKit, UIKit; Swift compilation and device QA still pending |
-| PAM Native | 1.46.0 to < 2.0.0 | From `pam-native.plugin.json`; PHP 8.5+ |
+| PAM Native | 1.53.1 to < 2.0.0 | From `pam-native.plugin.json`; PHP 8.5+ |
 
 <a id="api"></a>
 ## <picture><img src=".github/assets/icons/browser.svg" width="22" height="22" alt=""></picture> API

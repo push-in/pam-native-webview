@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Documentation
+
+- README: the PAM Native row of the requirements table says 1.53.1 to < 2.0.0, the range of
+  `pam-native.plugin.json`. It said 1.46.0 to < 2.0.0, so a project on an older core read that the
+  plugin was compatible and Composer and `pam` refused it (push-in/pam-team#147).
+
 ## 0.3.0 - 2026-12-09
 
 - Security: on Android, a frame other than the main one (an iframe of another site, an ad, an embed) could post page messages, which reached `onMessage` with the main frame's URL. Only the main frame posts now, through `androidx.webkit`'s web message listener; iOS already kept the main frame only.

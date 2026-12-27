@@ -13,6 +13,10 @@ jobs:
   php:
     name: PHP contracts
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        dependencies: [highest, lowest]
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -26,7 +30,7 @@ jobs:
       - name: Validate the package
         run: composer validate --strict --no-check-lock
       - name: Install dependencies
-        run: composer update --prefer-dist --no-interaction --no-progress
+        run: composer update --prefer-dist --no-interaction --no-progress ${{ matrix.dependencies == 'lowest' && '--prefer-lowest' || '' }}
       - name: Test the PHP API
         run: composer test
 
